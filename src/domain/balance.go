@@ -3,10 +3,11 @@ package domain
 import "math"
 
 type BalanceCheck struct {
-	PowerError  float64 `json:"powerError"`  // signed kW
-	EnergyError float64 `json:"energyError"` // signed kWh
-	SOCError    float64 `json:"socError"`    // worst absolute device error, kWh
-	OK          bool    `json:"ok"`
+	PowerError     float64 `json:"powerError"`     // signed kW
+	EnergyError    float64 `json:"energyError"`    // signed kWh
+	DayEnergyError float64 `json:"dayEnergyError"` // signed kWh since local midnight
+	SOCError       float64 `json:"socError"`       // worst absolute device error, kWh
+	OK             bool    `json:"ok"`
 }
 
 // Balance checks instantaneous and accumulated site flows as well as each
@@ -15,13 +16,22 @@ func Balance(s Station, st *State) BalanceCheck {
 	if st == nil {
 		return BalanceCheck{}
 	}
-	grid, storage, load := &st.Grid, &st.Storage, &st.Load
-	b := BalanceCheck{
-		PowerError:  grid.Power + storage.Power - load.Power,
-		EnergyError: grid.Usage - grid.Discharge + storage.Discharge - storage.Charge - load.Usage,
+	// Without a grid meter there is no independent site flow to compare.
+	// The battery inventory checks still run in that mode.
+	b := BalanceCheck{OK: true}
+	if !s.GridDisabled {
+		grid, storage, load, pv, charger := &st.Grid, &st.Storage, &st.Load, &st.PV, &st.Charger
+		supply := grid.Usage + storage.Discharge + pv.Generation
+		usage := grid.Discharge + storage.Charge + load.Usage + charger.Usage
+		daySupply := grid.DayUsage + storage.DayDischarge + pv.DayGeneration
+		dayUsage := grid.DayDischarge + storage.DayCharge + load.DayUsage + charger.DayUsage
+		b.PowerError = grid.Power + storage.Power + pv.Power - load.Power - charger.Power
+		b.EnergyError = supply - usage
+		b.DayEnergyError = daySupply - dayUsage
+		b.OK = withinTolerance(b.PowerError, math.Abs(grid.Power)+math.Abs(storage.Power)+pv.Power+load.Power+charger.Power) &&
+			withinTolerance(b.EnergyError, supply+usage) &&
+			withinTolerance(b.DayEnergyError, daySupply+dayUsage)
 	}
-	b.OK = withinTolerance(b.PowerError, math.Abs(grid.Power)+math.Abs(storage.Power)+load.Power) &&
-		withinTolerance(b.EnergyError, grid.Usage+grid.Discharge+storage.Discharge+storage.Charge+load.Usage)
 	for _, u := range s.Units {
 		if u.Kind != "storage" {
 			continue

@@ -43,8 +43,8 @@ func (s Station) Validate() error {
 			return err
 		}
 		storage := u.Kind == "storage"
-		if !storage && u.Kind != "load" {
-			return errors.New("仅支持储能和负荷单元")
+		if !storage && u.Kind != "load" && u.Kind != "pv" && u.Kind != "charger" {
+			return errors.New("仅支持储能、负荷、光伏和充电桩单元")
 		}
 		if storage && !(0 <= u.MinSOC && u.MinSOC < u.MaxSOC && u.MaxSOC <= 100) {
 			return fmt.Errorf("%s 的 SOC 上下限不合法", u.Name)
@@ -61,15 +61,29 @@ func (s Station) Validate() error {
 				return fmt.Errorf("%s 额定功率无效", d.Name)
 			}
 			rated += d.RatedKW
-			if storage {
+			switch u.Kind {
+			case "storage":
 				if d.Kind != "ems" || !valid(d.CapacityKWh) || !(u.MinSOC <= d.InitialSOC && d.InitialSOC <= u.MaxSOC) {
 					return fmt.Errorf("%s 的类型、额定容量或初始 SOC 不合法", d.Name)
 				}
-			} else if d.Kind != "light" && d.Kind != "ac" && d.Kind != "loadMeter" {
-				return fmt.Errorf("%s 的负荷设备类型错误", d.Name)
+			case "load":
+				if d.Kind != "light" && d.Kind != "ac" && d.Kind != "loadMeter" {
+					return fmt.Errorf("%s 的负荷设备类型错误", d.Name)
+				}
+			case "pv":
+				if d.Kind != "inverter" {
+					return fmt.Errorf("%s 应为光伏逆变器", d.Name)
+				}
+			case "charger":
+				if d.Kind != "charger" || (d.CapacityKWh != 0 && !valid(d.CapacityKWh)) {
+					return fmt.Errorf("%s 的充电桩类型或车辆电池容量不合法", d.Name)
+				}
 			}
 		}
 		if f := u.Feeder; f != nil {
+			if !storage && u.Kind != "load" {
+				return fmt.Errorf("%s 不支持配置馈线", u.Name)
+			}
 			if err := register(f.ID, f.Name); err != nil {
 				return err
 			}

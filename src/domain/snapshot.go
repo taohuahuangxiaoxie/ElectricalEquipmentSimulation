@@ -23,9 +23,17 @@ func (s Station) Clone() Station {
 // Resume jumps over paused wall time without producing any power or energy in the gap.
 func Resume(s Station, st *State, now time.Time) {
 	prev, t := st.Time.In(China), now.In(China)
-	month := t.Month() != prev.Month() || t.Year() != prev.Year()
-	if month || t.Day() != prev.Day() {
-		rollover(st, month)
+	rollover(st, prev, t)
+	if t.After(prev) {
+		// A real-time pause interrupts the session, even if the next active
+		// period happens to have the same setpoint. Do not bill the gap.
+		for _, u := range s.Units {
+			if u.Kind == "charger" {
+				for _, d := range u.Devices {
+					st.Devices[d.ID].Power = 0
+				}
+			}
+		}
 	}
 	st.Time = t
 	dispatch(s, st, st.Time)
@@ -53,7 +61,7 @@ func (s Station) Compatible(next Station) bool {
 		a.Name, b.Name = "", ""
 		return a == b
 	}
-	if s.SiteID != next.SiteID || !slices.EqualFunc(s.Meters, next.Meters, equalDevice) {
+	if s.SiteID != next.SiteID || s.GridDisabled != next.GridDisabled || !slices.EqualFunc(s.Meters, next.Meters, equalDevice) {
 		return false
 	}
 	return slices.EqualFunc(s.Units, next.Units, func(a, b Unit) bool {

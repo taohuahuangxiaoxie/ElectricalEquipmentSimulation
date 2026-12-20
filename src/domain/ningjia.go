@@ -38,11 +38,21 @@ uRdrUeDY CtGuDX7L Z7AyUZQn Cz4PnZgd cSRLBe2M 8QvRIN69 ujUCXY2q M86U3WZL 8Tt1NwhU
 kUFqKm3A vFwWccKb`)
 	add(&ac, "ac", "空调（室外机）", 6.5, "aZxYjvED vjyRusvx KLrasfuB 9YyzmxMo SSXkVqF5 fpm4uDhK")
 	add(&light, "light", "照明", 4.01, "1BktFj6G TNzRwrW9 IIu6yZSY meD6LaFm zeBbR6SW EqMfI6Cd qYwqCCpD Ym2Jemvv exU9zfE3 9NgTnkb4")
+	// AC-side schedules are editable examples. The hybrid system's storage
+	// already has its own EMS, so neither branch includes its power.
+	pv := Unit{ID: "7wrPLHvz", Name: "光储充-光伏单元", Kind: "pv",
+		Devices: []Device{{ID: "hgUyP0OA", Name: "光储充-光", Kind: "inverter", RatedKW: 400}}}
+	for i, kw := range []float64{16, 64, 136, 216, 280, 332, 360, 312, 244, 164, 80, 24} {
+		pv.Plan = append(pv.Plan, Period{fmt.Sprintf("%02d:00", 6+i), fmt.Sprintf("%02d:00", 7+i), kw})
+	}
+	charger := Unit{ID: "LZquwseh", Name: "光储充-充电单元", Kind: "charger",
+		Devices: []Device{{ID: "jdPHRtEO", Name: "光储充-充", Kind: "charger", RatedKW: 120, CapacityKWh: 20}},
+		Plan:    []Period{{"08:00", "09:30", 40}, {"11:00", "13:00", 60}, {"15:30", "16:30", 45}, {"18:00", "21:00", 30}}}
 	s := Station{SiteID: "TT3nQawN", Name: "宁家服务苏州直营站微零碳项目", GatewayID: "EIBjNE93",
 		Units: []Unit{
 			makeStorage("n5IRLze6", "储能单元", "fYMuFAsN", "EMS", "dCmzGvv4", "储能馈线2", 115, 232.96),
 			makeStorage("o90vXOPp", "光储充-储能单元", "bQWkMcVv", "光储充-储", "4EAUp9sP", "储能馈线1", 100, 206),
-			ac, light,
+			ac, light, pv, charger,
 		}, Broker: Broker{Interval: 5}}
 	for i, id := range []string{"nmuIx7tN", "wyyfRXMI", "VXrLkkd1", "NKjLfKv8"} {
 		s.Meters = append(s.Meters, Device{ID: id, Name: fmt.Sprintf("进线2000_%d", i+1), Kind: "line", Share: 1})

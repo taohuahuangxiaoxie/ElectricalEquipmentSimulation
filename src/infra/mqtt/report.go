@@ -55,6 +55,9 @@ func Encode(s domain.Station, st *domain.State, sequence int64) Report {
 			add(f.ID).measure(*f, &unit, st.Units[unit.ID])
 		}
 	}
+	if s.GridDisabled {
+		return r
+	}
 	var totalWeight float64
 	for _, meter := range s.Meters {
 		totalWeight += lineWeight(meter)
@@ -154,6 +157,10 @@ func (d *Device) measure(cfg domain.Device, u *domain.Unit, r *domain.Reading) {
 		d.set(bit(r.Power > 0), "lightOnOff")
 	case "loadMeter":
 		d.loadMeter(r)
+	case "inverter":
+		d.inverter(r, cfg.RatedKW)
+	case "charger":
+		d.charger(r, cfg.CapacityKWh)
 	}
 }
 
@@ -287,6 +294,10 @@ func (d *Device) phasePower(p float64, line bool) {
 	} else {
 		d.set(26, "Temp")
 	}
+	d.voltages()
+}
+
+func (d *Device) voltages() {
 	d.set(phaseVoltage, "Ua")
 	d.set(lineVoltage, "Uab")
 	d.set(phaseVoltage, "Ub")

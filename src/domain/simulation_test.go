@@ -373,6 +373,9 @@ func TestNingjiaBalanceEveryMinute(t *testing.T) {
 	if err := s.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	if len(s.Units) != 6 || s.Units[4].Kind != "pv" || s.Units[5].Kind != "charger" {
+		t.Fatal("expected six Ningjia units, including solar and vehicle charging")
+	}
 	start := time.Date(2026, 12, 20, 0, 0, 0, 0, China)
 	st := NewState(s, start)
 	for minute := 1; minute <= 1440; minute++ {
@@ -386,10 +389,14 @@ func TestNingjiaBalanceEveryMinute(t *testing.T) {
 		for _, u := range s.Units {
 			for _, d := range u.Devices {
 				r := st.Devices[d.ID]
-				if u.Kind == "storage" {
+				switch u.Kind {
+				case "storage":
 					netPower -= r.Power
 					netEnergy += (r.SOC - d.InitialSOC) * d.CapacityKWh / 100
-				} else {
+				case "pv":
+					netPower -= r.Power
+					netEnergy -= r.Generation
+				case "load", "charger":
 					netPower += r.Power
 					netEnergy += r.Usage
 				}
@@ -401,15 +408,25 @@ func TestNingjiaBalanceEveryMinute(t *testing.T) {
 			t.Fatalf("grid and equipment disagree at %v", st.Time)
 		}
 	}
-	if st.Storage.Charge <= 0 || st.Storage.Discharge <= 0 || st.Load.Usage <= 0 {
-		t.Fatal("template must exercise both power directions and nonzero loads")
-	}
+	// Independent integrals of the default daily plans. At 14:44:48 the
+	// 206 kWh battery fills and the grid reverses from import to export
+	// within the same hourly PV interval.
+	checkNumber(t, st.Load.Usage, 2344.24)
+	checkNumber(t, st.PV.Generation, 2228)
+	checkNumber(t, st.PV.GenerationHours, 12)
+	checkNumber(t, st.Charger.Usage, 315)
+	checkNumber(t, st.Storage.Charge, 520.384)
+	checkNumber(t, st.Storage.Discharge, 671.168)
+	checkNumber(t, st.Grid.Usage, 858.650666666667)
+	checkNumber(t, st.Grid.Discharge, 578.194666666667)
 	day := NewState(s, start)
 	Advance(s, day, start.Add(24*time.Hour))
 	checkNumber(t, st.Grid.Usage, day.Grid.Usage)
 	checkNumber(t, st.Grid.Discharge, day.Grid.Discharge)
 	checkNumber(t, st.Storage.SOC, day.Storage.SOC)
 	checkNumber(t, st.Load.Usage, day.Load.Usage)
-	t.Logf("Ningjia 24 h: load %.6f, charge %.6f, discharge %.6f, import %.6f, export %.6f kWh",
-		st.Load.Usage, st.Storage.Charge, st.Storage.Discharge, st.Grid.Usage, st.Grid.Discharge)
+	checkNumber(t, st.PV.Generation, day.PV.Generation)
+	checkNumber(t, st.Charger.Usage, day.Charger.Usage)
+	t.Logf("Ningjia 24 h: load %.6f, PV %.6f, EV %.6f, charge %.6f, discharge %.6f, import %.6f, export %.6f kWh",
+		st.Load.Usage, st.PV.Generation, st.Charger.Usage, st.Storage.Charge, st.Storage.Discharge, st.Grid.Usage, st.Grid.Discharge)
 }

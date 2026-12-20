@@ -140,10 +140,113 @@ func TestIncomingLineShares(t *testing.T) {
 	})
 }
 
+func TestDisabledGridSkipsOnlyLineMeters(t *testing.T) {
+	s := domain.Ningjia()
+	st := domain.NewState(s, time.Date(2026, 1, 1, 12, 0, 0, 0, domain.China))
+	domain.Advance(s, st, st.Time.Add(time.Hour))
+	full := valuesFor(s, st)
+	for _, line := range s.Meters {
+		for _, code := range Codes("line") {
+			delete(full, line.ID+"."+code)
+		}
+	}
+	s.GridDisabled = true
+	got := valuesFor(s, st)
+	if len(got) != len(full) {
+		t.Fatalf("grid disabled: got %d points, want %d", len(got), len(full))
+	}
+	assertValues(t, got, full)
+}
+
+func TestInverterAndChargingSessions(t *testing.T) {
+	s := domain.Station{Units: []domain.Unit{
+		{ID: "array", Kind: "pv", Devices: []domain.Device{{ID: "pv", Kind: "inverter", RatedKW: 400}}, Plan: []domain.Period{{Start: "08:00", End: "10:00", Power: 196}}},
+		{ID: "pile", Kind: "charger", Devices: []domain.Device{{ID: "c", Kind: "charger", RatedKW: 120, CapacityKWh: 20}}, Plan: []domain.Period{{Start: "08:00", End: "10:00", Power: 20}}},
+	}}
+	start := time.Date(2026, 1, 1, 8, 0, 0, 0, domain.China)
+	st := domain.NewState(s, start)
+	domain.Advance(s, st, start.Add(90*time.Minute))
+	// Two vehicles have each received 15 kWh. A third session starts
+	// immediately, leaving the lifetime charging meter at 30 kWh.
+	assertValues(t, valuesFor(s, st), map[string]string{
+		"pv.P": "196", "pv.GenP": "196", "pv.DCP": "200", "pv.DCVolt": "800", "pv.DCI": "250",
+		"pv.MPPT16Curr": "15.625", "pv.PV32Curr": "7.8125", "pv.MPPT1Volt": "800", "pv.PV1Volt": "800",
+		"pv.CumulGenEng": "294", "pv.HourGenEng": "98", "pv.DayGenEng": "294",
+		"pv.GenAccumTime": "1.5", "pv.MonthlyRunTime": "5400", "pv.INVGenerating": "1",
+		"c.P": "20", "c.ChgDhgP": "20", "c.Plug1P": "20", "c.Plug1Volt": "400", "c.Plug1Curr": "50",
+		"c.Plug1CurrNegMeter": "0", "c.Plug1CurrPosMeter": "30", "c.Plug1StartMeter": "30",
+		"c.Plug1StartTime": strconv.FormatInt(st.Time.UnixMilli(), 10), "c.Plug1CurrSOC": "20",
+		"c.Plug1MeterReading": "0", "c.Plug1Duration": "0", "c.Plug1RemainingDuration": "0.75",
+	})
+	domain.Advance(s, st, start.Add(105*time.Minute))
+	active := valuesFor(s, st)
+	assertValues(t, active, map[string]string{
+		"c.Plug1CurrPosMeter": "35", "c.Plug1CurrNegMeter": "0", "c.Plug1Duration": "900",
+		"c.Plug1CurrSOC": "45", "c.Plug1StartSOC": "20", "c.Plug1MeterReading": "5",
+		"c.Plug1RemainingDuration": "0.5", "c.Plug1StartMeter": "30", "c.Plug1Status": "5",
+	})
+	for k, v := range active {
+		if strings.HasPrefix(k, "c.Plug2") && v != "0" {
+			t.Errorf("unavailable connector %s reported %s", k, v)
+		}
+	}
+	domain.Advance(s, st, start.Add(3*time.Hour))
+	assertValues(t, valuesFor(s, st), map[string]string{
+		"pv.GenP": "0", "pv.HourGenEng": "0", "pv.CumulGenEng": "392", "pv.INVStandbyCondition": "1",
+		"c.ChgDhgP": "0", "c.Plug1Status": "1", "c.Plug1CurrPosMeter": "40", "c.Plug1CurrNegMeter": "0",
+		"c.Plug1MeterReading": "0", "c.Plug1Duration": "0", "c.Plug1Curr": "0",
+	})
+}
+
+func TestUnknownVehicleCapacity(t *testing.T) {
+	d := Device{}
+	d.charger(&domain.Reading{Power: 12, Usage: 7}, 0)
+	var unavailable []string
+	for _, v := range d.VS {
+		if v.Q != 0 {
+			unavailable = append(unavailable, v.M)
+		}
+	}
+	if !slices.Equal(unavailable, []string{"Plug1CurrSOC", "Plug1RemainingDuration", "Plug1StartSOC"}) {
+		t.Fatalf("unexpected charger quality flags %v", unavailable)
+	}
+}
+
 // Ordered 遥测 and 遥信 lists read from Ningjia device configuration.
 // Deliberately exclude writable 遥调 and 遥控 controls.
 func TestNingjiaPlatformMapping(t *testing.T) {
 	want := map[string]string{
+		"inverter": `HourGenEng Ia Ib Ic InstantIrradiance InverterTemp P PF DayGenEng
+			MonthlyRunTime PVTemp Q Temp Ua Uab Ub Ubc Uc
+			Uca CumulGenEng DCI DCP DCVolt Efficiency Freq GenAccumTime GenP
+			MPPT1Curr MPPT1Volt MPPT2Curr MPPT2Volt MPPT3Curr MPPT3Volt MPPT4Curr MPPT4Volt MPPT5Curr
+			MPPT5Volt MPPT6Curr MPPT6Volt MPPT7Curr MPPT7Volt MPPT8Curr MPPT8Volt MPPT9Curr MPPT9Volt
+			MPPT10Curr MPPT10Volt MPPT11Curr MPPT11Volt MPPT12Curr MPPT12Volt MPPT13Curr MPPT13Volt MPPT14Curr
+			MPPT14Volt MPPT15Curr MPPT15Volt MPPT16Curr MPPT16Volt PV1Curr PV1Volt PV2Curr PV2Volt
+			PV3Curr PV3Volt PV4Curr PV4Volt PV5Curr PV5Volt PV6Curr PV6Volt PV7Curr
+			PV7Volt PV8Curr PV8Volt PV9Curr PV9Volt PV10Curr PV10Volt PV11Curr PV11Volt
+			PV12Curr PV12Volt PV13Curr PV13Volt PV14Curr PV14Volt PV15Curr PV15Volt PV16Curr
+			PV16Volt PV17Curr PV17Volt PV18Curr PV18Volt PV19Curr PV19Volt PV20Curr PV20Volt
+			PV21Curr PV21Volt PV22Curr PV22Volt PV23Curr PV23Volt PV24Curr PV24Volt PV25Curr
+			PV25Volt PV26Curr PV26Volt PV27Curr PV27Volt PV28Curr PV28Volt PV29Curr PV29Volt
+			PV30Curr PV30Volt PV31Curr PV31Volt PV32Curr PV32Volt PV1Temp PV2Temp PV3Temp
+			PV4Temp PV5Temp PV6Temp PV7Temp PV8Temp PV9Temp PV10Temp PV11Temp PV12Temp
+			PV13Temp PV14Temp PV15Temp PV16Temp PV17Temp PV18Temp PV19Temp PV20Temp PV21Temp
+			PV22Temp PV23Temp PV24Temp PV25Temp PV26Temp PV27Temp PV28Temp CommStatus InerterRunStatus
+			INVFaultyStop LowInsImpedance OverTempShutdown ACSurgeProtFault AmbientOverHumFault AmbientOverTempFault AutoLimitGridConnect AuxPwrFault DCCircuitArcFault
+			DCInputOverVolt DeratedRun ExternalFanFault GridFreqAbn GridOverFreqAlarm GridOverVolt GridPhaseToPEShort GridPowerLossAlarm GridUnderFreqAlarm
+			GridUnderVolt GridVoltAbn GridVoltImbalanceAlarm INVDoorOpen INVEmerShutdown INVGenerating INVStandbyCondition InternalFanAlarm InverterSwStatus
+			OffGridOutputOverload PVAnbAlarm PVBackFeedAlarm PVLost PVReverseConnectAlarm PVShtOrRev PVsConFault PowerLimitShutdown PwrLimitOp
+			ResidualCurrentAbn TotalFaultStatus TotalShutdownStatus pvVoltHigh ACBreakerOpened AmbientOverTempAlarm InvCloudST CommStatusCloud StartStopStatus
+			SysOverVoltAlert CommAbn DCSurgeProtDeviceError GridConnectStatus`,
+		"charger": `PlugWorkingStatus P Q UniCloudST CommStatusCloud ChgDhgP MonthlyRunTime ChgPileStatus CommStatus
+			Plug1AlarmStatus Plug1BMSCurr Plug1BMSVolt Plug1ChgDhgCardNumber Plug1ChgDhgMode Plug1ChgDhgStartStopStatus Plug1ChgDhgStrategy Plug1ChgDhgTotalCost Plug1Curr
+			Plug1CurrMeter Plug1CurrNegMeter Plug1CurrPosMeter Plug1CurrSOC Plug1Duration Plug1MeterReading Plug1P Plug1PreChgCurrPosMeter Plug1PreDhgCurrNegMeter
+			Plug1RemainingDuration Plug1ReservationFlag Plug1ReservationStartTime Plug1ReservationTimeout Plug1StartMeter Plug1StartMethod Plug1StartSOC Plug1StartTime Plug1Status
+			Plug1StopReason Plug1StrategyParameters Plug1Volt Plug2AlarmStatus Plug2BMSCurr Plug2BMSVolt Plug2ChgDhgCardNumber Plug2ChgDhgMode Plug2ChgDhgStartStopStatus
+			Plug2ChgDhgStrategy Plug2ChgDhgTotalCost Plug2Curr Plug2CurrMeter Plug2CurrNegMeter Plug2CurrPosMeter Plug2CurrSOC Plug2Duration Plug2MeterReading
+			Plug2P Plug2PreChgCurrPosMeter Plug2PreDhgCurrNegMeter Plug2RemainingDuration Plug2ReservationFlag Plug2ReservationStartTime Plug2ReservationTimeout Plug2StartMeter Plug2StartMethod
+			Plug2StartSOC Plug2StartTime Plug2Status Plug2StopReason Plug2StrategyParameters Plug2Volt`,
 		"ems": `SOC P CumulChgEng CumulDhgEng PSetReturn MaxDhgP MaxChgP BESSRunStatus ESSStartStopStatus
 			LocalEmsComm LocalEmsControllerRunMode RemoteLocalSw UniCloudST CommStatusCloud ACPCtrlMode BMSRunStatus ChgDhgP CommStatus
 			ConvStopCondition DCI DCP DCVolt FaultClearCmdReturnValue FaultClearReturn GridConnectStatus GridFreq HistoryInputEng
@@ -184,7 +287,9 @@ func TestNingjiaPlatformMapping(t *testing.T) {
 		for _, device := range unit.Devices {
 			kinds[device.ID] = device.Kind
 		}
-		kinds[unit.Feeder.ID] = unit.Feeder.Kind
+		if unit.Feeder != nil {
+			kinds[unit.Feeder.ID] = unit.Feeder.Kind
+		}
 	}
 	for _, line := range s.Meters {
 		kinds[line.ID] = line.Kind
@@ -207,7 +312,7 @@ func TestNingjiaPlatformMapping(t *testing.T) {
 		delete(kinds, d.ID)
 		points += len(d.VS)
 	}
-	if len(kinds) != 0 || len(report.Device) != 108 || points != 1864 {
+	if len(kinds) != 0 || len(report.Device) != 110 || points != 2135 {
 		t.Fatalf("missing devices %v, got %d devices with %d data points", kinds, len(report.Device), points)
 	}
 	t.Logf("Ningjia: %d devices, %d data points", len(report.Device), points)

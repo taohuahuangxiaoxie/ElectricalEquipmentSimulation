@@ -203,3 +203,128 @@ test('keeps existing site meter in sync and does not reuse a password on another
   form.save()
   assert.equal(saved.pop().broker.hasPassword, false)
 })
+
+test('creates PV and charging units with independent device lists and nonnegative plans', async (t) => {
+  const { form, saved } = mount(t)
+  for (const [kind, device] of [
+    ['pv', 'inverter'],
+    ['charger', 'charger'],
+  ]) {
+    form.addUnit(kind)
+    const u = form.unit.value
+    assert.equal(u.kind, kind)
+    assert.equal(u.feeder, null)
+    assert.equal(u.minSoc, undefined)
+    assert.equal(u.maxSoc, undefined)
+    assert.deepEqual(u.plan, [])
+    assert.equal(u.devices[0].kind, device)
+    assert.equal(u.devices[0].initialSoc, undefined)
+    u.devices[0].ratedKw = 24
+    form.count.value = 3
+    form.resizeDevices()
+    assert.equal(form.installed.value, 72)
+    assert.equal(new Set(u.devices.map((d) => d.id)).size, 3)
+    assert.ok(u.devices.every((d) => d.kind === device))
+    form.addPeriod()
+    assert.equal(u.plan[0].mode, undefined)
+    for (const invalid of [-1, 73]) {
+      u.plan[0].power = invalid
+      form.save()
+      assert.match(form.message.value, /计划功率/)
+      assert.equal(saved.length, 0)
+    }
+    u.plan[0].power = 36
+    form.save()
+    assert.deepEqual(saved.pop().units.at(-1).plan, [{ start: '08:00', end: '10:00', power: 36 }])
+    await nextTick()
+  }
+  assert.equal(form.simulatedCount.value, 7)
+})
+
+test('PV and charger editors omit storage settings and explain unscheduled periods', async (t) => {
+  const component = await compile(true)
+  const { form, saved } = mount(t)
+  for (const [kind, label, hint] of [
+    ['pv', '光伏逆变器', '未排时段不发电'],
+    ['charger', '充电桩', '不向电网放电'],
+  ]) {
+    form.addUnit(kind)
+    form.save()
+    const props = { station: saved.pop(), unitId: form.unit.value.id }
+    const units = await renderToString(createSSRApp(component, { ...props, tab: 'units' }))
+    assert.ok(units.includes(label))
+    assert.doesNotMatch(units, /初始 SOC|上报储能馈线|上报负荷电表/)
+    const plan = await renderToString(createSSRApp(component, { ...props, tab: 'plan' }))
+    assert.ok(plan.includes(hint))
+    assert.doesNotMatch(plan, /SOC 下限|充放电计划/)
+  }
+})
+
+test('grid simulation defaults on and disabling preserves configured lines and weights', async (t) => {
+  const input = station()
+  input.meters = [1, 2].map((i) => ({ kind: 'line', id: 'line' + i, name: '进线' + i, share: i }))
+  const { form, saved } = mount(t, input)
+  const component = await compile(true)
+  const basic = (station) => renderToString(createSSRApp(component, { station, tab: 'basic' }))
+  assert.match(await basic(input), /type="checkbox" checked/)
+  assert.equal(form.deviceCount.value, 3)
+  assert.equal(form.simulatedCount.value, 3)
+  form.draft.gridDisabled = true
+  assert.equal(form.resets.value, true)
+  assert.equal(form.deviceCount.value, 3)
+  assert.equal(form.simulatedCount.value, 1)
+  form.save()
+  const disabled = saved.pop()
+  assert.equal(disabled.gridDisabled, true)
+  assert.deepEqual(disabled.meters, input.meters)
+  assert.match(await basic(disabled), /停止进线计算和上报/)
+  form.draft.gridDisabled = false
+  assert.equal(form.resets.value, false)
+  form.save()
+  assert.deepEqual(saved.pop().meters, input.meters)
+  assert.equal(form.simulatedCount.value, 3)
+})
+
+test('charger vehicle capacity is optional and supports per-device or batch edits', async (t) => {
+  const input = station()
+  input.units.push({
+    id: 'charging1',
+    kind: 'charger',
+    name: '充电桩单元',
+    plan: [],
+    devices: [{ id: 'charger1', kind: 'charger', name: '充电桩', ratedKw: 120, capacityKwh: 20 }],
+  })
+  const component = await compile(true)
+  const render = (unitId) => renderToString(createSSRApp(component, { station: input, unitId, tab: 'units' }))
+  const html = await render('charging1')
+  assert.match(html, /车辆容量 kWh/)
+  assert.match(html, /value="20"/)
+  assert.match(html, /留空或填 0.*20%.*95%/)
+  assert.doesNotMatch(html, /初始 SOC|设备类型/)
+  assert.doesNotMatch(await render('storage1'), /车辆容量/)
+
+  const { form, saved } = mount(t, input)
+  form.goTo('units', 1)
+  const devices = form.unit.value.devices
+  form.save()
+  assert.deepEqual(saved.pop(), input)
+  for (const bad of [-1, 1e-8, 1e12, 'abc']) {
+    devices[0].capacityKwh = bad
+    form.save()
+    assert.match(form.message.value, /车辆容量/)
+    assert.equal(saved.length, 0)
+  }
+  for (const disabled of ['', 0, undefined]) {
+    devices[0].capacityKwh = disabled
+    form.save()
+    assert.equal(saved.pop().units[1].devices[0].capacityKwh, 0)
+  }
+  form.addDevice()
+  devices[0].capacityKwh = 48.5
+  form.copyRatings()
+  form.save()
+  assert.deepEqual(
+    saved.pop().units[1].devices.map((d) => d.capacityKwh),
+    [48.5, 48.5],
+  )
+})

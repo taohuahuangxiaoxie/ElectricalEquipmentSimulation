@@ -15,7 +15,11 @@ function segments(u) {
   if (!parts.length && u.kind === 'load') parts.push([0, 1440, total(u.devices, 'ratedKw')])
   return parts.filter(([a, b]) => a < b)
 }
-const kind = (u, p) => (!p ? '待机' : u.kind === 'load' ? '用电' : p > 0 ? '放电' : '充电')
+function kind(u, p) {
+  if (!p) return '待机'
+  if (u.kind === 'storage') return p > 0 ? '放电' : '充电'
+  return { pv: '发电', charger: '车辆充电', load: '用电' }[u.kind]
+}
 const timePos = () => ((new Date(props.view.state.time).getTime() / 60000 + 480) % 1440) / 14.4 + '%'
 </script>
 <template>
@@ -23,7 +27,7 @@ const timePos = () => ((new Date(props.view.state.time).getTime() / 60000 + 480)
     <article class="card" v-for="u in view.config.units" :key="u.id">
       <div class="card-top">
         <h2>{{ u.name }}</h2>
-        <span class="tag">{{ mode(view.state.units[u.id], u.kind === 'storage') }}</span>
+        <span class="tag">{{ mode(view.state.units[u.id], u.kind) }}</span>
         <div class="spacer"></div>
         <button class="link" @click="$emit('edit', 'plan', u.id)"><PencilLine />编辑计划</button>
       </div>
@@ -48,14 +52,14 @@ const timePos = () => ((new Date(props.view.state.time).getTime() / 60000 + 480)
       </div>
       <div class="plan-legend">
         <span v-for="p in u.plan"
-          ><i :class="kind(u, p)"></i>{{ p.start }} – {{ p.end }}　{{ kind(u, p.power) }}
+          ><i :class="kind(u, p.power)"></i>{{ p.start }} – {{ p.end }}　{{ kind(u, p.power) }}
           {{ Math.abs(p.power) }} kW</span
         >
-        <span v-if="!u.plan?.length">{{ u.kind === 'storage' ? '全天待机' : '全天按额定功率运行' }}</span>
+        <span v-if="!u.plan?.length">{{ u.kind === 'load' ? '全天按额定功率运行' : '全天待机' }}</span>
       </div>
     </article>
   </div>
   <div class="footnote">
-    <Info />计划按北京时间每日重复。时间轴上的竖线代表仿真时刻。储能达到 SOC 限值后停止该方向的充放电。
+    <Info />计划按北京时间每日重复，竖线代表仿真时刻。储能触限后停止该方向的充放电。光伏和充电桩在计划外待机，车辆只充电。
   </div>
 </template>

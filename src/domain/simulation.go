@@ -5,6 +5,13 @@ import (
 	"time"
 )
 
+// Model a queue of vehicles for a positive charging period. A charger with
+// unknown vehicle capacity meters its energy without inventing a vehicle SOC.
+const (
+	VehicleStartSOC = 20.0
+	VehicleEndSOC   = 95.0
+)
+
 // Minute parses HH:mm in [00:00,24:00]. The end of the day is only valid
 // as the end of a plan. Validation of that context belongs to the caller.
 func Minute(s string) int {
@@ -58,12 +65,10 @@ func Advance(s Station, st *State, to time.Time) {
 			// The demand extremum may be reached partway through this step.
 			at := end.Add(-time.Duration(math.Round(left * float64(time.Hour))))
 			hours := min(left, dispatch(s, st, at))
-			integrate(s, st, hours, band)
+			integrate(s, st, at, hours, band)
 			left -= hours
 		}
-		if end.Day() != st.Time.Day() {
-			rollover(st, end.Month() != st.Time.Month())
-		}
+		rollover(st, st.Time, end)
 		st.Time = end
 	}
 	dispatch(s, st, st.Time)
@@ -74,7 +79,7 @@ func Advance(s Station, st *State, to time.Time) {
 func nextBoundary(s Station, at time.Time) (time.Time, int) {
 	bands := [...]int{4, 4, 3, 3, 2, 1, 2, 2, 1, 0, 1, 2}
 	slot := at.Hour() / 2
-	now, next := at.Hour()*60+at.Minute(), (slot+1)*120
+	now, next := at.Hour()*60+at.Minute(), (at.Hour()+1)*60
 	for _, u := range s.Units {
 		for _, p := range u.Plan {
 			for _, minute := range [...]int{Minute(p.Start), Minute(p.End)} {
@@ -94,6 +99,9 @@ func requestedPower(u Unit, minute int, rated float64) float64 {
 	for _, p := range u.Plan {
 		a, b := Minute(p.Start), Minute(p.End)
 		if (a <= minute && minute < b) || (b < a && (a <= minute || minute < b)) {
+			if u.Kind != "storage" {
+				return max(0, p.Power)
+			}
 			return p.Power
 		}
 	}
@@ -101,7 +109,7 @@ func requestedPower(u Unit, minute int, rated float64) float64 {
 }
 
 func canRun(u Unit, target, soc float64) bool {
-	if u.Kind == "load" {
+	if u.Kind != "storage" {
 		return target > 0
 	}
 	return (target > 0 && soc > u.MinSOC) || (target < 0 && soc < u.MaxSOC)
@@ -121,6 +129,8 @@ func timeToLimit(u Unit, d Device, r *Reading) float64 {
 func dispatch(s Station, st *State, at time.Time) float64 {
 	st.Storage.resetAggregate()
 	st.Load.resetAggregate()
+	st.PV.resetAggregate()
+	st.Charger.resetAggregate()
 	minute := at.Hour()*60 + at.Minute()
 	untilLimit, siteCapacity := math.Inf(1), 0.0
 	for _, u := range s.Units {
@@ -140,6 +150,7 @@ func dispatch(s Station, st *State, at time.Time) float64 {
 		unit.Target = target
 		for _, d := range u.Devices {
 			r := st.Devices[d.ID]
+			wasActive := r.Power > 0
 			r.Power, r.Target = 0, 0
 			if rated > 0 {
 				r.Target = target * (d.RatedKW / rated)
@@ -148,30 +159,49 @@ func dispatch(s Station, st *State, at time.Time) float64 {
 				fraction := min(1, math.Abs(target)/available)
 				r.Power = math.Copysign(d.RatedKW*fraction, target)
 			}
-			if u.Kind == "storage" {
+			switch u.Kind {
+			case "storage":
 				capacity += d.CapacityKWh
 				unit.SOC += r.SOC * d.CapacityKWh
 				if r.Power != 0 {
 					untilLimit = min(untilLimit, timeToLimit(u, d, r))
 				}
-			} else {
+			case "charger":
+				if r.Power == 0 {
+					r.ChargingSince, r.SessionHours, r.SessionUsage = 0, 0, 0
+				} else if !wasActive {
+					r.ChargingSince, r.SessionHours, r.SessionUsage = at.UnixMilli(), 0, 0
+				}
+				r.SOC = 0
+				if r.Power > 0 && d.CapacityKWh > 0 {
+					r.SOC = VehicleStartSOC + 100*r.SessionUsage/d.CapacityKWh
+				}
+				r.observeDemand(at)
+			case "load":
 				r.observeDemand(at)
 			}
 			unit.sum(r)
 		}
-		if u.Kind == "storage" {
+		var total *Reading
+		switch u.Kind {
+		case "storage":
+			total = &st.Storage
 			st.Storage.SOC += unit.SOC
 			siteCapacity += capacity
 			if capacity > 0 {
 				unit.SOC /= capacity
 			}
-			st.Storage.sum(unit)
-			st.Storage.Target += target
-		} else {
+		case "pv":
+			total = &st.PV
+		case "charger":
+			total = &st.Charger
 			unit.observeDemand(at)
-			st.Load.sum(unit)
-			st.Load.Target += target
+		case "load":
+			total = &st.Load
+			unit.observeDemand(at)
 		}
+		total.sum(unit)
+		total.Target += target
 		if u.Feeder != nil {
 			// A feeder measures the entire unit. It is never another participant.
 			st.Devices[u.Feeder.ID] = unit
@@ -180,10 +210,20 @@ func dispatch(s Station, st *State, at time.Time) float64 {
 	if siteCapacity > 0 {
 		st.Storage.SOC /= siteCapacity
 	}
-	st.Grid.Power = st.Load.Power - st.Storage.Power
-	st.Grid.Target = st.Load.Target - st.Storage.Target
 	st.Load.observeDemand(at)
-	st.Grid.observeDemand(at)
+	st.Charger.observeDemand(at)
+	if s.GridDisabled {
+		st.Grid = Reading{}
+	} else {
+		st.Grid.Power = st.Load.Power + st.Charger.Power - st.PV.Power - st.Storage.Power
+		// Summing many device shares can leave a sub-register residual
+		// at exact balance. Do not start a spurious import/export interval.
+		if math.Abs(st.Grid.Power) < 5e-10 {
+			st.Grid.Power = 0
+		}
+		st.Grid.Target = st.Load.Target + st.Charger.Target - st.PV.Target - st.Storage.Target
+		st.Grid.observeDemand(at)
+	}
 	st.MonthMaxDemand = st.Grid.MonthMaxDemand
 	return untilLimit
 }
@@ -193,6 +233,7 @@ func dispatch(s Station, st *State, at time.Time) float64 {
 func (r *Reading) resetAggregate() {
 	*r = Reading{
 		MonthHours:         r.MonthHours,
+		GenerationHours:    r.GenerationHours,
 		MonthMaxDemand:     r.MonthMaxDemand,
 		MonthMinDemand:     r.MonthMinDemand,
 		MonthMaxDemandTime: r.MonthMaxDemandTime,
@@ -215,16 +256,19 @@ func (r *Reading) sum(other *Reading) {
 	r.Charge += other.Charge
 	r.Discharge += other.Discharge
 	r.Usage += other.Usage
+	r.Generation += other.Generation
 	r.DayCharge += other.DayCharge
 	r.DayDischarge += other.DayDischarge
 	r.DayUsage += other.DayUsage
+	r.DayGeneration += other.DayGeneration
+	r.HourGeneration += other.HourGeneration
 	for i := range r.ChargeBands {
 		r.ChargeBands[i] += other.ChargeBands[i]
 		r.DischargeBands[i] += other.DischargeBands[i]
 	}
 }
 
-func integrate(s Station, st *State, hours float64, band int) {
+func integrate(s Station, st *State, at time.Time, hours float64, band int) {
 	storageActive := false
 	for _, u := range s.Units {
 		unit := st.Units[u.ID]
@@ -232,6 +276,9 @@ func integrate(s Station, st *State, hours float64, band int) {
 			continue
 		}
 		unit.MonthHours += hours
+		if u.Kind == "pv" {
+			unit.GenerationHours += hours
+		}
 		for _, d := range u.Devices {
 			r := st.Devices[d.ID]
 			if r.Power == 0 {
@@ -239,7 +286,18 @@ func integrate(s Station, st *State, hours float64, band int) {
 			}
 			r.MonthHours += hours
 			kwh := r.Power * hours
-			if u.Kind == "load" {
+			switch u.Kind {
+			case "pv":
+				r.Generation += kwh
+				r.DayGeneration += kwh
+				r.HourGeneration += kwh
+				r.GenerationHours += hours
+				continue
+			case "charger":
+				r.chargeVehicle(at, hours, kwh, d.CapacityKWh)
+				r.recordUsage(kwh, band)
+				continue
+			case "load":
 				r.recordUsage(kwh, band)
 				continue
 			}
@@ -268,8 +326,13 @@ func integrate(s Station, st *State, hours float64, band int) {
 	if storageActive {
 		st.Storage.MonthHours += hours
 	}
-	if st.Load.Power > 0 {
-		st.Load.MonthHours += hours
+	if st.PV.Power > 0 {
+		st.PV.GenerationHours += hours
+	}
+	for _, r := range []*Reading{&st.Load, &st.PV, &st.Charger} {
+		if r.Power > 0 {
+			r.MonthHours += hours
+		}
 	}
 	if st.Grid.Power != 0 {
 		st.Grid.MonthHours += hours
@@ -279,6 +342,31 @@ func integrate(s Station, st *State, hours float64, band int) {
 			st.Grid.recordDischarge(-st.Grid.Power*hours, band)
 		}
 	}
+}
+
+// A vehicle reaching the session limit is immediately replaced while demand
+// remains positive. The meter includes all vehicles, the session only the
+// current one. Power is constant during this interval, so a coarse advance
+// can account for multiple vehicle changes without additional grid events.
+func (r *Reading) chargeVehicle(at time.Time, hours, kwh, capacity float64) {
+	r.SessionHours += hours
+	r.SessionUsage += kwh
+	if capacity <= 0 {
+		return
+	}
+	full := capacity * (VehicleEndSOC - VehicleStartSOC) / 100
+	epsilon := min(full*1e-10, 1e-8)
+	if r.SessionUsage < full-epsilon {
+		return
+	}
+	remaining := math.Mod(r.SessionUsage, full)
+	if remaining < epsilon || full-remaining < epsilon {
+		remaining = 0
+	}
+	r.SessionUsage = remaining
+	r.SessionHours = remaining / r.Power
+	offset := time.Duration(math.Round((hours - r.SessionHours) * float64(time.Hour)))
+	r.ChargingSince = at.Add(offset).UnixMilli()
 }
 
 func (r *Reading) recordUsage(kwh float64, band int) {
@@ -293,9 +381,18 @@ func (r *Reading) recordDischarge(kwh float64, band int) {
 	r.DischargeBands[band] += kwh
 }
 
-func rollover(st *State, newMonth bool) {
+func rollover(st *State, before, after time.Time) {
+	newMonth := before.Year() != after.Year() || before.Month() != after.Month()
+	newDay := newMonth || before.Day() != after.Day()
+	if !newDay && before.Hour() == after.Hour() {
+		return
+	}
 	reset := func(r *Reading) {
-		r.DayUsage, r.DayCharge, r.DayDischarge = 0, 0, 0
+		r.HourGeneration = 0
+		if newDay {
+			r.DayUsage, r.DayCharge, r.DayDischarge = 0, 0, 0
+			r.DayGeneration = 0
+		}
 		if newMonth {
 			r.MonthHours = 0
 			r.MonthMaxDemand, r.MonthMaxDemandTime = 0, 0
@@ -310,6 +407,8 @@ func rollover(st *State, newMonth bool) {
 	}
 	reset(&st.Storage)
 	reset(&st.Load)
+	reset(&st.PV)
+	reset(&st.Charger)
 	reset(&st.Grid)
 	if newMonth {
 		st.MonthMaxDemand = 0

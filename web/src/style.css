@@ -445,7 +445,15 @@ main {
   min-width: 0;
 }
 .kpi-grid {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.gold {
+  --tone: #c08900;
+  --tint: #fff6d4;
+}
+.rose {
+  --tone: #d64f80;
+  --tint: #ffeaf1;
 }
 .blue {
   --tone: #217afa;
@@ -522,7 +530,8 @@ main {
   color: var(--muted);
   cursor: pointer;
 }
-.kpi:nth-child(2) .reads {
+.reads:disabled {
+  opacity: 1;
   cursor: default;
 }
 .reads strong {
@@ -847,6 +856,12 @@ tbody tr:hover {
 }
 .用电 {
   background: #2684fa;
+}
+.发电 {
+  background: #efac21;
+}
+.车辆充电 {
+  background: #df5083;
 }
 .待机 {
   background: #d5deeb;

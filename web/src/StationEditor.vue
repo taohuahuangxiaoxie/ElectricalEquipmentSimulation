@@ -9,8 +9,10 @@ import {
   ChevronRight,
   Clock3,
   Info,
+  PlugZap,
   Plus,
   RadioTower,
+  Sun,
   Trash2,
   X,
   Zap,
@@ -32,7 +34,44 @@ const tabs = [
   ['mqtt', 'MQTT 上报', RadioTower],
 ]
 const meters = { vt: '站点VT', pcc: 'PCC电表', line: '进线', site: '场站' }
-const types = { ems: 'EMS', ac: '空调', light: '照明', loadMeter: '负荷电表' }
+const types = {
+  ems: 'EMS',
+  ac: '空调',
+  light: '照明',
+  loadMeter: '负荷电表',
+  inverter: '光伏逆变器',
+  charger: '充电桩',
+}
+const unitTypes = {
+  storage: {
+    name: '储能',
+    icon: BatteryCharging,
+    plan: '充放电',
+    hint: '未排时段保持待机。',
+    device: { kind: 'ems', ratedKw: 100, capacityKwh: 200, initialSoc: 50 },
+  },
+  load: {
+    name: '负荷',
+    icon: Zap,
+    plan: '用电',
+    hint: '不设置计划时按额定功率全天用电，有计划时仅在所设时段用电。',
+    device: { kind: 'ac', ratedKw: 5 },
+  },
+  pv: {
+    name: '光伏',
+    icon: Sun,
+    plan: '光伏发电',
+    hint: '按逆变器合计发电功率填写，未排时段不发电。',
+    device: { kind: 'inverter', ratedKw: 50 },
+  },
+  charger: {
+    name: '充电桩',
+    icon: PlugZap,
+    plan: '充电桩用电',
+    hint: '充电桩仅模拟用电，不向电网放电。未排时段保持待机。',
+    device: { kind: 'charger', ratedKw: 60 },
+  },
+}
 const copy = (value) => JSON.parse(JSON.stringify(value))
 const dialog = ref()
 const panel = ref()
@@ -45,6 +84,7 @@ draft.meters ||= []
 draft.units ||= []
 for (const u of draft.units) {
   u.plan ||= []
+  if (u.kind !== 'storage') continue
   for (const p of u.plan) {
     p.mode = p.power < 0 ? 'charge' : 'discharge'
     p.power = Math.abs(p.power)
@@ -57,6 +97,7 @@ const selected = ref(
   ),
 )
 const unit = computed(() => draft.units[selected.value])
+const unitType = computed(() => unitTypes[unit.value.kind])
 const page = ref(0)
 const pageSize = 8
 const pageStart = computed(() => page.value * pageSize)
@@ -64,19 +105,22 @@ const count = ref(unit.value?.devices.length || 1)
 const pages = computed(() => Math.ceil(unit.value.devices.length / pageSize))
 const visibleDevices = computed(() => unit.value.devices.slice(pageStart.value, pageStart.value + pageSize))
 const storage = computed(() => unit.value?.kind === 'storage')
+const charger = computed(() => unit.value?.kind === 'charger')
+const capacity = (d) =>
+  d.kind === 'charger' && (d.capacityKwh == null || d.capacityKwh === '') ? 0 : d.capacityKwh
 const matches = computed(() => {
   const [first, ...others] = unit.value.devices
   return others.filter(
     (d) =>
       d.kind === first.kind &&
-      (d.ratedKw !== first.ratedKw || (storage.value && d.capacityKwh !== first.capacityKwh)),
+      (d.ratedKw !== first.ratedKw || ((storage.value || charger.value) && capacity(d) !== capacity(first))),
   )
 })
 function copyRatings() {
   const first = unit.value.devices[0]
   for (const d of matches.value) {
     d.ratedKw = first.ratedKw
-    if (storage.value) d.capacityKwh = first.capacityKwh
+    if (storage.value || charger.value) d.capacityKwh = first.capacityKwh
   }
 }
 const power = (u) => u.devices.reduce((s, d) => s + Number(d.ratedKw), 0)
@@ -84,18 +128,21 @@ const installed = computed(() => Number(power(unit.value).toFixed(6)))
 const deviceCount = computed(() =>
   draft.units.reduce((n, u) => n + u.devices.length + Number(!!u.feeder), draft.meters.length),
 )
+const simulatedCount = computed(
+  () => deviceCount.value - (draft.gridDisabled ? draft.meters.filter((m) => m.kind === 'line').length : 0),
+)
 const sameBroker = computed(
   () => broker.url === props.station.broker.url && broker.username === props.station.broker.username,
 )
 const topic = computed(
   () => '/' + draft.siteId + '/' + (draft.gatewayId || '{gatewayId}') + '/v2/report/publish',
 )
-const unitLabel = (kind) => (kind === 'storage' ? '储能' : '负荷')
 const hasMeter = (kind) => draft.meters.find((m) => m.kind === kind)
 function identity() {
-  const device = (d) => d && [d.id, d.kind, d.ratedKw, d.capacityKwh, d.initialSoc, d.share]
+  const device = (d) => d && [d.id, d.kind, d.ratedKw, capacity(d), d.initialSoc, d.share]
   return JSON.stringify([
     draft.siteId,
+    !!draft.gridDisabled,
     draft.meters.map(device),
     draft.units.map((u) => [u.id, u.kind, u.minSoc, u.maxSoc, u.devices.map(device), device(u.feeder)]),
   ])
@@ -148,6 +195,7 @@ function addLine() {
 }
 
 function feeder(kind) {
+  if (kind !== 'storage' && kind !== 'load') return null
   return kind === 'storage'
     ? { id: id(), name: '储能馈线', kind: 'storageMeter' }
     : { id: id(), name: '负荷电表', kind: 'loadMeter' }
@@ -163,11 +211,7 @@ function removePeriod(index) {
 }
 function resizeDevices() {
   const list = unit.value.devices
-  const last =
-    list.at(-1) ||
-    (storage.value
-      ? { kind: 'ems', ratedKw: 100, capacityKwh: 200, initialSoc: 50 }
-      : { kind: 'ac', ratedKw: 5 })
+  const last = list.at(-1) || unitType.value.device
   if (count.value < list.length) list.splice(count.value)
   while (list.length < count.value) {
     list.push({ ...last, id: id(), name: types[last.kind] + '_' + (list.length + 1) })
@@ -190,12 +234,11 @@ function addUnit(kind) {
   const n = draft.units.filter((u) => u.kind === kind).length + 1
   draft.units.push({
     id: id(),
-    name: unitLabel(kind) + '单元_' + n,
+    name: unitTypes[kind].name + '单元_' + n,
     kind,
     devices: [],
-    feeder: feeder(kind),
-    minSoc: 10,
-    maxSoc: 90,
+    feeder: deviceCount.value < 999 ? feeder(kind) : null,
+    ...(kind === 'storage' && { minSoc: 10, maxSoc: 90 }),
     plan: [],
   })
   goTo('units', draft.units.length - 1)
@@ -249,7 +292,7 @@ function planIssue(u) {
 
 function addPeriod() {
   const u = unit.value
-  let start = 0
+  let start = !u.plan.length && (u.kind === 'pv' || u.kind === 'charger') ? 8 * 60 : 0
   let end = 1440
   for (const s of segments(u.plan)) {
     if (s.start > start) {
@@ -266,7 +309,7 @@ function addPeriod() {
   u.plan.push({
     start: hhmm(start),
     end: hhmm(Math.min(end, start + 120)),
-    mode: storage.value && u.plan.at(-1)?.mode !== 'charge' ? 'charge' : 'discharge',
+    ...(storage.value && { mode: u.plan.at(-1)?.mode !== 'charge' ? 'charge' : 'discharge' }),
     power: installed.value,
   })
   nextTick(() => (panel.value.scrollTop = panel.value.scrollHeight))
@@ -303,6 +346,8 @@ function validate() {
   for (const [i, u] of draft.units.entries()) {
     const error = check(u) || (u.feeder && check(u.feeder))
     if (error) return ['units', error, i]
+    if ((u.kind === 'pv' || u.kind === 'charger') && u.feeder)
+      return ['units', u.name + ' 不支持配置馈线或电表', i]
     if (
       u.kind === 'storage' &&
       (!Number.isFinite(u.minSoc) ||
@@ -316,8 +361,12 @@ function validate() {
     for (const [n, d] of u.devices.entries()) {
       const error = check(d)
       if (error) return ['units', error, i, n]
+      if (u.kind !== 'load' && d.kind !== unitTypes[u.kind].device.kind)
+        return ['units', d.name + ' 与单元类型不匹配', i, n]
       if (!validRating(d.ratedKw) || (u.kind === 'storage' && !validRating(d.capacityKwh)))
         return ['units', d.name + ' 的额定参数应在 0.000001 至 10 亿之间', i, n]
+      if (u.kind === 'charger' && capacity(d) !== 0 && !validRating(capacity(d)))
+        return ['units', d.name + ' 的车辆容量请留空、填 0 或填入 0.000001 至 10 亿之间的数值（kWh）', i, n]
       if (
         u.kind === 'storage' &&
         (!Number.isFinite(d.initialSoc) || d.initialSoc < u.minSoc || d.initialSoc > u.maxSoc)
@@ -359,10 +408,13 @@ function save() {
     if (meter.share === '') delete meter.share
   }
   for (const u of result.units) {
+    if (u.kind === 'charger') {
+      for (const device of u.devices) device.capacityKwh = capacity(device)
+    }
     u.plan = u.plan.map(({ start, end, mode, power }) => ({
       start,
       end,
-      power: mode === 'charge' ? -power : power,
+      power: u.kind === 'storage' && mode === 'charge' ? -power : power,
     }))
   }
   message.value = ''
@@ -404,18 +456,28 @@ function save() {
         </div>
         <p>站点和网关 ID 用于生成 MQTT 主题。对接平台时，请与实际台账保持一致。</p>
         <div class="summary">
-          <div>
-            <BatteryCharging />储能单元 <b>{{ draft.units.filter((u) => u.kind === 'storage').length }}</b>
+          <div v-for="(spec, kind) in unitTypes" :key="kind" :class="kind">
+            <component :is="spec.icon" />{{ spec.name }}单元
+            <b>{{ draft.units.filter((u) => u.kind === kind).length }}</b>
           </div>
-          <div>
-            <Zap />负荷单元 <b>{{ draft.units.filter((u) => u.kind === 'load').length }}</b>
-          </div>
-          <span>共 {{ deviceCount }} 台设备</span>
+          <span>仿真 {{ simulatedCount }} 台设备</span>
           <button class="link" @click="goTo('units')">配置设备<ChevronRight /></button>
         </div>
+        <label class="inline enable">
+          <input
+            type="checkbox"
+            :checked="!draft.gridDisabled"
+            @change="draft.gridDisabled = !$event.target.checked"
+          />
+          启用电网仿真
+        </label>
+        <p>电网功率 = 负荷 + 充电桩用电 + 储能充电 − 光伏发电 − 储能放电。正值为购电，负值为上网。</p>
+        <p v-if="draft.gridDisabled" class="grid-off">
+          已关闭电网仿真。保留进线台账，停止进线计算和上报，其他设备照常仿真。
+        </p>
         <button class="meter-toggle" :aria-expanded="meterOpen" @click="meterOpen = !meterOpen">
-          <ChevronRight :class="{ open: meterOpen }" />站级上报设备
-          <span>已选 {{ draft.meters.length }} 项</span>
+          <ChevronRight :class="{ open: meterOpen }" />进线台账
+          <span>已配置 {{ draft.meters.length }} 台</span>
         </button>
         <div v-if="meterOpen" class="meter-list">
           <div v-if="draft.meters.length" class="meter-row">
@@ -464,26 +526,26 @@ function save() {
           </select>
           <template v-if="active === 'units' || !unit">
             <button
-              v-for="kind in ['storage', 'load']"
+              v-for="(spec, kind) in unitTypes"
               :key="kind"
               :disabled="draft.units.length >= 100 || deviceCount >= 1000"
               @click="addUnit(kind)"
             >
-              <Plus />{{ unitLabel(kind) }}单元
+              <Plus />{{ spec.name }}单元
             </button>
           </template>
           <button v-else class="link" @click="goTo('units')">管理设备<ChevronRight /></button>
         </div>
-        <p v-if="!unit">添加储能或负荷单元后，即可配置设备与计划。</p>
+        <p v-if="!unit">添加单元后，即可配置设备与运行计划。</p>
         <template v-else-if="active === 'units'">
           <div class="row">
-            <h3>{{ unitLabel(unit.kind) }}单元</h3>
+            <h3>{{ unitType.name }}单元</h3>
             <button class="link danger" @click="removeUnit"><Trash2 />移除单元</button>
           </div>
           <div class="fields">
             <label>单元名称<input v-model.trim="unit.name" /></label>
             <label>单元 ID<input v-model.trim="unit.id" class="code" /></label>
-            <label class="wide inline"
+            <label v-if="storage || unit.kind === 'load'" class="wide inline"
               ><input
                 type="checkbox"
                 :checked="!!unit.feeder"
@@ -492,7 +554,7 @@ function save() {
               上报{{ storage ? '储能馈线' : '负荷电表'
               }}<span>汇总单元内全部设备{{ storage ? '，放电为正、充电为负' : '' }}</span>
             </label>
-            <template v-if="unit.feeder">
+            <template v-if="unit.feeder && (storage || unit.kind === 'load')">
               <label>{{ storage ? '馈线' : '电表' }}名称<input v-model.trim="unit.feeder.name" /></label>
               <label
                 >{{ storage ? '馈线' : '电表' }}设备 ID<input v-model.trim="unit.feeder.id" class="code"
@@ -535,15 +597,16 @@ function save() {
           </div>
           <div class="table-scroll">
             <div class="table" :class="{ storage }">
-              <span>设备名称</span><span>设备 ID</span><span v-if="!storage">设备类型</span
+              <span>设备名称</span><span>设备 ID</span><span v-if="!storage && !charger">设备类型</span
               ><span>额定功率 kW</span>
               <template v-if="storage"><span>容量 kWh</span><span>初始 SOC %</span></template>
+              <span v-else-if="charger">车辆容量 kWh</span>
               <span />
               <template v-for="(d, index) in visibleDevices" :key="pageStart + index">
                 <input v-model.trim="d.name" :aria-label="'设备名称 ' + (pageStart + index + 1)" />
                 <input v-model.trim="d.id" :aria-label="d.name + ' ID'" class="code" />
                 <select
-                  v-if="!storage"
+                  v-if="unit.kind === 'load'"
                   :value="d.kind"
                   :aria-label="d.name + ' 类型'"
                   @change="changeKind(d, pageStart + index, $event.target.value)"
@@ -552,6 +615,7 @@ function save() {
                     {{ types[kind] }}
                   </option>
                 </select>
+                <span v-else-if="!storage && !charger">{{ types[d.kind] }}</span>
                 <input
                   v-model.number="d.ratedKw"
                   type="number"
@@ -559,15 +623,17 @@ function save() {
                   min="0"
                   :aria-label="d.name + ' 额定功率'"
                 />
-                <template v-if="storage">
+                <template v-if="storage || charger">
                   <input
                     v-model.number="d.capacityKwh"
                     type="number"
                     step="any"
                     min="0"
-                    :aria-label="d.name + ' 容量'"
+                    :placeholder="charger ? '可选' : ''"
+                    :aria-label="d.name + (charger ? ' 车辆容量' : ' 容量')"
                   />
                   <input
+                    v-if="storage"
                     v-model.number="d.initialSoc"
                     type="number"
                     step="any"
@@ -587,8 +653,12 @@ function save() {
               </template>
             </div>
           </div>
+          <p v-if="charger">
+            车辆容量指每辆车的电池容量。留空或填 0 时不模拟车辆 SOC。填入正值后，每辆车从 20% 充到
+            95%，下一辆车立即接替，直至计划结束。
+          </p>
           <button v-if="!page && matches.length" class="link" @click="copyRatings">
-            将首台额定功率{{ storage ? '和容量' : '' }}应用到其余 {{ matches.length }} 台{{
+            将首台额定功率{{ storage || charger ? '和容量' : '' }}应用到其余 {{ matches.length }} 台{{
               types[unit.devices[0].kind]
             }}
           </button>
@@ -612,14 +682,14 @@ function save() {
             <p class="wide">设备达到上限后停止充电，达到下限后停止放电。初始 SOC 在设备清单中设置。</p>
           </div>
           <div class="row">
-            <h3>每日{{ storage ? '充放电' : '用电' }}计划</h3>
+            <h3>每日{{ unitType.plan }}计划</h3>
             <span>北京时间 · 单元额定功率 {{ installed }} kW</span>
           </div>
           <div class="timeline" aria-hidden="true">
             <i
               v-for="(s, i) in segments(unit.plan)"
               :key="i"
-              :class="storage ? s.p.mode : 'load'"
+              :class="storage ? s.p.mode : unit.kind"
               :style="{ left: s.start / 14.4 + '%', width: (s.end - s.start) / 14.4 + '%' }"
             />
           </div>
@@ -665,11 +735,7 @@ function save() {
             <Plus />添加时段
           </button>
           <p v-if="planIssue(unit)" class="issue">{{ planIssue(unit) }}</p>
-          <p>
-            结束时间早于开始时间时跨至次日。{{
-              storage ? '未排时段保持待机。' : '不设置计划时按额定功率全天用电，有计划时仅在所设时段用电。'
-            }}
-          </p>
+          <p>结束时间早于开始时间时跨至次日。{{ unitType.hint }}</p>
         </template>
       </template>
 
@@ -960,9 +1026,12 @@ function save() {
   background: #f4f8ff;
   padding: 14px 16px;
   border-radius: 8px;
-  gap: 22px;
+  gap: 14px;
   flex-wrap: wrap;
-  margin: 25px 0;
+  margin: 18px 0;
+}
+.summary div {
+  gap: 6px;
 }
 .summary .link {
   margin-left: auto;
@@ -974,10 +1043,20 @@ function save() {
 .summary b {
   font-size: 18px;
 }
-.summary div:nth-child(2) > * {
+.summary .load > * {
   color: #0a9c80;
 }
+.summary .pv > * {
+  color: #c47e08;
+}
+.summary .charger > * {
+  color: #8055c8;
+}
+.editor .grid-off {
+  color: #ac620b;
+}
 .editor .meter-toggle {
+  margin-top: 12px;
   border: none;
   padding: 0;
   font-weight: 600;
@@ -1006,6 +1085,9 @@ function save() {
 }
 .select-row {
   margin: 0 0 16px;
+}
+.select-row button {
+  padding-inline: 9px;
 }
 .select-row select {
   flex: 1;
@@ -1080,6 +1162,12 @@ function save() {
 }
 .timeline i.discharge {
   background: #ed9a32;
+}
+.timeline i.pv {
+  background: #efac21;
+}
+.timeline i.charger {
+  background: #8055c8;
 }
 .times {
   display: flex;
@@ -1180,11 +1268,16 @@ function save() {
     gap: 12px;
   }
   .summary {
-    gap: 12px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px 12px;
     padding: 10px;
   }
   .select-row select {
     flex-basis: 100%;
+  }
+  .select-row button:not(.link) {
+    flex: 1 0 42%;
   }
   .foot {
     flex-wrap: wrap;

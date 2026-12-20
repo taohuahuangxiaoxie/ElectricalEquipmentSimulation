@@ -30,6 +30,7 @@ type Protocol interface {
 }
 
 type Record struct {
+	Version  int            `json:"version,omitempty"`
 	Config   domain.Station `json:"config"`
 	State    *domain.State  `json:"state"`
 	Sequence int64          `json:"sequence"`
@@ -77,14 +78,17 @@ var ErrSave = errors.New("数据保存失败，请检查数据目录权限及空
 func New(repo Repository, proto Protocol, now time.Time) (*Service, error) {
 	a := &Service{repo: repo, protocol: proto, saved: now}
 	data, err := repo.Load()
-	fresh := errors.Is(err, fs.ErrNotExist)
-	if fresh {
+	checkpoint := errors.Is(err, fs.ErrNotExist)
+	if checkpoint {
 		s := domain.Ningjia()
-		data = []Record{{Config: s, State: domain.NewState(s, now), Speed: 1}}
+		data = []Record{{Version: recordVersion, Config: s, State: domain.NewState(s, now), Speed: 1}}
 	} else if err != nil {
 		return nil, err
 	}
 	for _, item := range data {
+		if item.Version < 0 || item.Version > recordVersion {
+			return nil, fmt.Errorf("不支持的场站存档版本 %d", item.Version)
+		}
 		if err := a.validate(item.Config); err != nil {
 			return nil, err
 		}
@@ -104,10 +108,21 @@ func New(repo Repository, proto Protocol, now time.Time) (*Service, error) {
 				}
 			}
 		}
+		if item.Version == 0 {
+			if item.extendLegacyNingjia() {
+				if err := item.Config.Validate(); err != nil {
+					return nil, fmt.Errorf("宁家存档升级失败: %w", err)
+				}
+				checkpoint = true
+			}
+			// A skipped archive needs no eager write. Its next normal save
+			// records that this topology decision has already been made.
+			item.Version = recordVersion
+		}
 		domain.Advance(item.Config, item.State, item.State.Time)
 		a.entries = append(a.entries, &runtime{Record: item})
 	}
-	if fresh {
+	if checkpoint {
 		if err := a.save(); err != nil {
 			return nil, err
 		}
@@ -209,7 +224,7 @@ func (a *Service) Put(oldID string, c domain.Station, now time.Time) error {
 	if err := a.validate(c); err != nil {
 		return err
 	}
-	n := &runtime{Record: Record{Config: c, Speed: 1}}
+	n := &runtime{Record: Record{Version: recordVersion, Config: c, Speed: 1}}
 	if old != nil {
 		n.Sequence = old.Sequence
 		if old.Config.Compatible(c) {

@@ -1,18 +1,22 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { hhmm, fmt, bj } from './format.js'
-const props = defineProps({ points: Array })
-const series = [
-  ['storage', '储能功率', '#176ff2'],
-  ['load', '负荷功率', '#fb952e'],
-  ['grid', '进线功率', '#845eec'],
-  ['soc', 'SOC', '#00af8c'],
-  ['target', '计划功率', '#7f94af'],
-]
+const props = defineProps({ points: Array, gridDisabled: Boolean })
+const series = computed(() =>
+  [
+    ['storage', '储能', '#176ff2'],
+    ['load', '普通负荷', '#ed8426'],
+    ['pv', '光伏', '#d8ac00'],
+    ['charger', '充电桩', '#df5083'],
+    ['grid', '进线', '#845eec'],
+    ['soc', 'SOC', '#00af8c'],
+    ['target', '储能计划', '#7f94af'],
+  ].filter(([k]) => k !== 'grid' || !props.gridDisabled),
+)
 const off = ref(['target']),
   index = ref(null),
   box = ref()
-const visible = computed(() => series.filter(([k]) => !off.value.includes(k)))
+const visible = computed(() => series.value.filter(([k]) => !off.value.includes(k)))
 const hover = computed(() => props.points[index.value])
 function toggle(k) {
   off.value = off.value.includes(k) ? off.value.filter((x) => x !== k) : [...off.value, k]

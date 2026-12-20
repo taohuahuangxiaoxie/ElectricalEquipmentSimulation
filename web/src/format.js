@@ -14,20 +14,20 @@ export const kinds = {
   ems: 'EMS',
   ac: '空调',
   light: '照明',
+  inverter: '光伏逆变器',
+  charger: '充电桩',
   line: '进线',
   loadMeter: '负荷电表',
   storageMeter: '储能馈线',
 }
-export const mode = (r, storage = true) =>
-  !r.power
-    ? storage && r.target
-      ? 'SOC 触限'
-      : '待机'
-    : !storage
-      ? '用电中'
-      : r.power > 0
-        ? '放电中'
-        : '充电中'
+export function mode(r, kind) {
+  if (kind === 'line') return r.power < 0 ? '上网' : r.power > 0 ? '购电' : '平衡'
+  if (!r.power) return kind === 'storage' && r.target ? 'SOC 触限' : '待机'
+  if (kind === 'pv') return '发电中'
+  if (kind === 'charger') return '车辆充电中'
+  if (kind === 'storage') return r.power > 0 ? '放电中' : '充电中'
+  return '用电中'
+}
 
 export function blank() {
   return {
@@ -74,7 +74,7 @@ export function groups(view) {
       reading: state.devices[d.id],
     })),
   }))
-  if (meters.length)
+  if (!config.gridDisabled && meters.length)
     g.push({
       name: '进线计量',
       id: '',

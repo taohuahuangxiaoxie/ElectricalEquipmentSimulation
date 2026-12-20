@@ -15,7 +15,16 @@ const codes = new Map(
 )
 
 test('every Ningjia MQTT point has a platform label, a unit or dimensionless indication, and a category', () => {
-  const devices = { ac: 88, ems: 2, light: 10, line: 4, loadMeter: 2, storageMeter: 2 }
+  const devices = {
+    ac: 88,
+    charger: 1,
+    ems: 2,
+    inverter: 1,
+    light: 10,
+    line: 4,
+    loadMeter: 2,
+    storageMeter: 2,
+  }
   assert.deepEqual([...codes.keys()].sort(), Object.keys(devices))
   let total = 0
   for (const [kind, list] of codes) {
@@ -27,11 +36,15 @@ test('every Ningjia MQTT point has a platform label, a unit or dimensionless ind
       else assert.match(name, /\p{Script=Han}/u, key)
       assert.equal(typeof signal, 'boolean', key)
       assert.equal(typeof unit, 'string', key)
-      if (signal || /^PF([abc]|SetReturn)?$/.test(code)) assert.equal(unit, '', key)
+      const plugField =
+        /^Plug[12](AlarmStatus|ChgDhgCardNumber|ChgDhgStrategy|ReservationFlag|StartMethod|StopReason|StrategyParameters)$/.test(
+          code,
+        )
+      if (signal || plugField || /^PF([abc]|SetReturn)?$/.test(code)) assert.equal(unit, '', key)
       else assert.ok(unit.length > 0, key)
     }
   }
-  assert.equal(total, 1864)
+  assert.equal(total, 2135)
 })
 
 test('keeps platform-specific labels for measurements and cloud indications', () => {
@@ -45,7 +58,6 @@ test('keeps platform-specific labels for measurements and cloud indications', ()
 
 test('wire units distinguish EMS charge power from active power and energy', () => {
   const expected = {
-    W: 'ChgDhgP',
     kW: 'P Payload PSetReturn BESChgDhgP DESLoadP PNeg PPos',
     kWh: 'CumulChgEng CumulDhgEng EngPPos EngPNegPeakMax EngPPosDeepVal',
     kvar: 'Q Qa Qb Qc',
@@ -62,13 +74,51 @@ test('wire units distinguish EMS charge power from active power and energy', () 
   }
 })
 
+test('PV and charging telemetry uses the platform units and signal categories', () => {
+  assert.equal(point('ChgDhgP', 'ems').unit, 'W')
+  assert.equal(point('ChgDhgP', 'charger').unit, 'kW')
+  for (const [kind, signals, analogs] of [
+    ['inverter', 51, 151],
+    ['charger', 11, 58],
+  ]) {
+    const list = codes.get(kind)
+    assert.equal(list.filter((code) => point(code, kind).signal).length, signals)
+    assert.equal(list.filter((code) => !point(code, kind).signal).length, analogs)
+  }
+  const units = {
+    HourGenEng: 'kWh',
+    GenAccumTime: 'h',
+    PV28Temp: '℃',
+    MPPT16Curr: 'A',
+    PV32Volt: 'V',
+    InstantIrradiance: 'W/㎡',
+    Plug1RemainingDuration: 'h',
+    Plug2Duration: 's',
+    Plug1ReservationTimeout: 's',
+    Plug1CurrSOC: '%',
+  }
+  for (const [code, unit] of Object.entries(units)) {
+    assert.equal(point(code, code.startsWith('Plug') ? 'charger' : 'inverter').unit, unit, code)
+  }
+  for (const n of [1, 2]) {
+    for (const code of codes.get('charger').filter((c) => c.startsWith('Plug' + n))) {
+      assert.equal(
+        point(code, 'charger').signal,
+        /^Plug[12](ChgDhgMode|ChgDhgStartStopStatus|Status)$/.test(code),
+        code,
+      )
+    }
+  }
+})
+
 test('all protection events, switches and operating states are discrete signals', () => {
   const discrete =
     /Status|Mode|Prot\d|Fault|Alarm|Trip|Action|Position|Pos$|Recloser|Circuit|Incident|Signal|Unch/
   for (const [kind, list] of codes) {
     for (const code of list) {
       if (
-        (discrete.test(code) && !['PPos', 'EngPPos', 'EngQPos'].includes(code)) ||
+        (discrete.test(code) &&
+          !['PPos', 'EngPPos', 'EngQPos', 'Plug1AlarmStatus', 'Plug2AlarmStatus'].includes(code)) ||
         [
           'UniCloudST',
           'RemoteLocalSw',

@@ -7,6 +7,8 @@ import {
   Settings2,
   ChevronLeft,
   BatteryCharging,
+  Sun,
+  Factory,
   PlugZap,
   UtilityPole,
   Network,
@@ -54,7 +56,7 @@ const data = computed(() =>
 const items = computed(() => (props.board ? data.value : rows.value))
 const pages = computed(() => Math.max(1, Math.ceil(items.value.length / 12)))
 const chunk = computed(() => items.value.slice((page.value - 1) * 12, page.value * 12))
-const icon = { storage: BatteryCharging, load: PlugZap, line: UtilityPole }
+const icon = { storage: BatteryCharging, load: Factory, line: UtilityPole, pv: Sun, charger: PlugZap }
 watch([filter, query, selected], () => {
   page.value = 1
 })
@@ -113,7 +115,10 @@ function choose(id) {
         <div>
           <small>有功功率 (kW)</small><b>{{ fmt(current.reading.power) }}</b>
         </div>
-        <div>
+        <div v-if="current.kind === 'pv'">
+          <small>累计发电 (kWh)</small><b>{{ fmt(current.reading.generation) }}</b>
+        </div>
+        <div v-else>
           <small>{{
             current.kind === 'storage'
               ? 'SOC (%)'
@@ -121,12 +126,18 @@ function choose(id) {
           }}</small
           ><b>{{ fmt(current.kind === 'storage' ? current.reading.soc : current.reading.usage) }}</b>
         </div>
-        <div v-if="current.kind !== 'load'">
+        <div v-if="current.kind === 'line' || current.kind === 'storage'">
           <small>累计{{ current.kind === 'line' ? '上网' : '放电' }} (kWh)</small
           ><b>{{ fmt(current.reading.discharge) }}</b>
         </div>
         <div v-if="current.kind === 'storage'">
           <small>累计充电 (kWh)</small><b>{{ fmt(current.reading.charge) }}</b>
+        </div>
+        <div v-else-if="current.kind === 'pv'">
+          <small>今日发电 (kWh)</small><b>{{ fmt(current.reading.dayGeneration) }}</b>
+        </div>
+        <div v-else-if="current.kind === 'charger'">
+          <small>今日用电 (kWh)</small><b>{{ fmt(current.reading.dayUsage) }}</b>
         </div>
         <div v-else>
           <small>月最大需量 (kW)</small><b>{{ fmt(current.reading.monthMaxDemand) }}</b>
@@ -169,11 +180,11 @@ function choose(id) {
               <td>{{ p.name }}</td>
               <td class="code">{{ p.m }}</td>
               <td>
-                <strong>{{ p.v }}</strong>
+                <strong>{{ p.q ? '—' : p.v }}</strong>
               </td>
               <td>{{ p.unit || '—' }}</td>
               <td>{{ p.signal ? '遥信' : '遥测' }}</td>
-              <td><span class="tag green" v-if="!p.q">正常数据</span><span v-else>异常</span></td>
+              <td><span class="tag green" v-if="!p.q">正常数据</span><span v-else>无有效数据</span></td>
             </tr>
           </tbody>
         </table>
@@ -196,13 +207,7 @@ function choose(id) {
               <td>{{ kinds[d.kind] }}</td>
               <td>
                 <span class="tag" :class="{ green: d.reading.power }">{{
-                  current.kind === 'line'
-                    ? d.reading.power < 0
-                      ? '上网'
-                      : d.reading.power > 0
-                        ? '购电'
-                        : '平衡'
-                    : mode(d.reading, current.kind === 'storage')
+                  mode(d.reading, current.kind)
                 }}</span>
               </td>
               <td>{{ fmt(d.reading.power, 3) }}</td>
@@ -222,7 +227,11 @@ function choose(id) {
         {{
           board
             ? '量测值与 MQTT v2 报文预览一致，照明设备以开关状态上报。'
-            : '关联电表反映单元汇总值，不重复计入功率与电量。'
+            : current.kind === 'pv'
+              ? '光伏按逆变器交流侧输出计入发电量。'
+              : current.kind === 'charger'
+                ? '充电桩只消耗电能，充电时段可连续服务多辆车。'
+                : '关联电表反映单元汇总值，不重复计入功率与电量。'
         }}
       </div>
     </section>

@@ -5,4 +5,4 @@ resources:
 images:
   - name: mcgrid
     newName: mcgrid
-    newTag: 1.0.0
+    newTag: 1.1.0
