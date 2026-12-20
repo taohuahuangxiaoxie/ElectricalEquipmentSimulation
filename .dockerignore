@@ -1,0 +1,12 @@
+**
+!src/
+!src/**
+src/iface/dist/**
+src/data/
+src/**/*.exe
+!web/
+!web/**
+web/node_modules/
+web/dist/
+web/.env*
+web/**/*.log

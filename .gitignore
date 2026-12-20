@@ -1,0 +1,10 @@
+/web/node_modules/
+/web/dist/
+/src/iface/dist/*
+!/src/iface/dist/.gitkeep
+/data/
+/src/data/
+/bin/
+*.exe
+*.log
+.env
